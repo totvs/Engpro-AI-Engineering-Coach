@@ -1,5 +1,8 @@
 {
     "github.copilot.enable": {
         "markdown": true
-    }
+    },
+    "advpl.projectActive": "AI-Engineering-Coach",
+    "advpl.environments": [],
+    "advpl.selectedEnvironment": "Selecione o Ambiente"
 }
