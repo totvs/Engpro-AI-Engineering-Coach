@@ -67,6 +67,7 @@ function makeTurn(opts: {
   stopReason?: string;
   toolCalls?: Array<{ toolName: string; args: Record<string, unknown> }>;
   elapsedTime?: number;
+  creditsUsed?: number;
 }): MessageEnvelope[] {
   const ts = opts.ts || '2026-01-15T10:00:00.000Z';
   const execId = opts.executionId;
@@ -92,12 +93,13 @@ function makeTurn(opts: {
     }
   }
 
-  if (opts.elapsedTime !== undefined) {
-    msgs.push({
-      id: `${execId}-usage`,
-      timestamp: ts,
-      payload: { type: 'usage_summary', elapsedTime: opts.elapsedTime, executionId: execId },
-    });
+  if (opts.elapsedTime !== undefined || opts.creditsUsed !== undefined) {
+    const summaryPayload: Record<string, unknown> = { type: 'usage_summary', executionId: execId };
+    if (opts.elapsedTime !== undefined) summaryPayload.elapsedTime = opts.elapsedTime;
+    if (opts.creditsUsed !== undefined) {
+      summaryPayload.promptTurnSummaries = [{ unit: 'credit', unitPlural: 'credits', usage: opts.creditsUsed }];
+    }
+    msgs.push({ id: `${execId}-usage`, timestamp: ts, payload: summaryPayload });
   }
 
   msgs.push({
@@ -250,6 +252,74 @@ describe('parseKiroSessions', () => {
         const req = sessions[0].requests[0];
         expect(req.promptTokens).toBeNull();
         expect(req.completionTokens).toBeNull();
+      },
+    );
+  });
+
+  it('extracts creditsUsed from usage_summary promptTurnSummaries', () => {
+    const messages = makeTurn({
+      userContent: 'Build a feature',
+      assistantContent: 'Done',
+      executionId: 'exec-credits',
+      creditsUsed: 10.223928585754564,
+    });
+
+    withKiroSession(
+      { id: 'sess_credits', modelId: 'claude-sonnet-4.5', agentMode: 'vibe' },
+      messages,
+      (root) => {
+        const sessions = parseKiroSessions(root);
+        const req = sessions[0].requests[0];
+        expect(req.creditsUsed).toBeCloseTo(10.223928585754564);
+      },
+    );
+  });
+
+  it('sums credits across multiple promptTurnSummaries in one usage_summary', () => {
+    const ts = '2026-01-15T10:00:00.000Z';
+    const execId = 'exec-multi-credits';
+    const messages: MessageEnvelope[] = [
+      { id: `${execId}-user`, timestamp: ts, payload: { type: 'user', content: 'task' } },
+      { id: `${execId}-start`, timestamp: ts, payload: { type: 'turn_start', executionId: execId } },
+      { id: `${execId}-say`, timestamp: ts, payload: { type: 'assistant', content: 'ok', executionId: execId } },
+      {
+        id: `${execId}-usage`, timestamp: ts,
+        payload: {
+          type: 'usage_summary',
+          executionId: execId,
+          promptTurnSummaries: [
+            { unit: 'credit', unitPlural: 'credits', usage: 3.5 },
+            { unit: 'credit', unitPlural: 'credits', usage: 1.25 },
+          ],
+        },
+      },
+      { id: `${execId}-end`, timestamp: ts, payload: { type: 'turn_end', stopReason: 'end_turn', executionId: execId } },
+    ];
+
+    withKiroSession(
+      { id: 'sess_multi_credits', modelId: 'claude-sonnet-4.5', agentMode: 'vibe' },
+      messages,
+      (root) => {
+        const sessions = parseKiroSessions(root);
+        expect(sessions[0].requests[0].creditsUsed).toBeCloseTo(4.75);
+      },
+    );
+  });
+
+  it('leaves creditsUsed undefined when usage_summary has no credit entries', () => {
+    const messages = makeTurn({
+      userContent: 'test',
+      assistantContent: 'test',
+      executionId: 'exec-nocredits',
+      elapsedTime: 1000,
+    });
+
+    withKiroSession(
+      { id: 'sess_nocredits', modelId: 'claude-sonnet-4.5', agentMode: 'vibe' },
+      messages,
+      (root) => {
+        const sessions = parseKiroSessions(root);
+        expect(sessions[0].requests[0].creditsUsed).toBeUndefined();
       },
     );
   });

@@ -92,6 +92,11 @@ export interface SessionRequest {
    *  Only set when the source actually exposes the value — never guessed.
    *  Values: 'max' | 'high' | 'medium' | 'low'. `null`/missing = unknown. */
   reasoningEffort?: 'max' | 'high' | 'medium' | 'low' | null;
+  /** Direct AI-credit usage reported by harnesses that meter in credits rather
+   *  than tokens (e.g. Kiro). When present, the consumption analyzer uses this
+   *  value directly instead of computing credits from token counts. The field
+   *  represents the actual billing charge for this single turn/request. */
+  creditsUsed?: number;
   /** Per-request finalization state — distinguishes requests that never had
    *  a chance to produce token data (still in-flight, or completed with an
    *  error like cancellation, network failure, length limit) and requests

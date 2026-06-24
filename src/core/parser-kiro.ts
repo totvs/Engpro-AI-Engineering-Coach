@@ -108,6 +108,7 @@ interface KiroToolCallPayload {
 
 interface KiroUsageSummaryPayload {
   type: 'usage_summary';
+  promptTurnSummaries?: Array<{ unit?: string; usage?: number }>;
   elapsedTime?: number;
   executionId?: string;
 }
@@ -202,6 +203,7 @@ interface KiroTurnAccumulator {
   editedFiles: string[];
   referencedFiles: string[];
   elapsedTime: number | null;
+  creditsUsed: number | null;
   isCanceled: boolean;
 }
 
@@ -215,6 +217,7 @@ function emptyTurn(): KiroTurnAccumulator {
     editedFiles: [],
     referencedFiles: [],
     elapsedTime: null,
+    creditsUsed: null,
     isCanceled: false,
   };
 }
@@ -239,7 +242,8 @@ function buildRequestFromTurn(
     referencedFiles: [...new Set(turn.referencedFiles)],
     isCanceled: turn.isCanceled,
     totalElapsed: turn.elapsedTime,
-    // Kiro does not expose per-request token counts in its JSONL format.
+    creditsUsed: turn.creditsUsed ?? undefined,
+    // Kiro reports usage in credits, not tokens.
     promptTokens: null,
     completionTokens: null,
     cacheReadTokens: null,
@@ -314,8 +318,17 @@ function reconstructKiroRequests(
 
       case 'usage_summary': {
         const p = payload as KiroUsageSummaryPayload;
-        if (currentTurn && typeof p.elapsedTime === 'number') {
-          currentTurn.elapsedTime = p.elapsedTime;
+        if (currentTurn) {
+          if (typeof p.elapsedTime === 'number') {
+            currentTurn.elapsedTime = p.elapsedTime;
+          }
+          if (Array.isArray(p.promptTurnSummaries)) {
+            for (const entry of p.promptTurnSummaries) {
+              if (entry.unit === 'credit' && typeof entry.usage === 'number') {
+                currentTurn.creditsUsed = (currentTurn.creditsUsed ?? 0) + entry.usage;
+              }
+            }
+          }
         }
         break;
       }

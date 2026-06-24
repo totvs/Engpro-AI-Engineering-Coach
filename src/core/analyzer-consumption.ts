@@ -158,6 +158,24 @@ function attributePerRequest(
   isPending: boolean,
   preferPending: boolean = false,
 ): void {
+  // Fast path: harness reports credits directly (e.g. Kiro). No token data
+  // is available in this case, so we populate zero-token fields and mark
+  // the request as complete with the direct credit value.
+  if (r.creditsUsed != null && r.creditsUsed > 0) {
+    out.set(r, {
+      uncachedInput: 0,
+      totalInput: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      credits: r.creditsUsed,
+      status: 'complete',
+      partialOutput: 0,
+      kind: 'exact',
+    });
+    return;
+  }
+
   const t = resolveTokens(r.promptTokens, r.completionTokens, r.cacheReadTokens, r.cacheWriteTokens);
   const credits = t.missing ? 0 : tokenCostInCredits(
     r.modelId || 'untracked',
@@ -349,7 +367,11 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
       this.applyAiCreditRequest(summary, request, billing.get(request));
     }
 
-    summary.topRequests.sort((a, b) => (b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens));
+    summary.topRequests.sort((a, b) => {
+      const creditDiff = b.credits - a.credits;
+      if (creditDiff !== 0) return creditDiff;
+      return (b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens);
+    });
     summary.topRequests.splice(10);
     const allModels = Array.from(summary.costByModel.keys()).sort((a, b) =>
       (summary.costByModel.get(b)?.credits || 0) - (summary.costByModel.get(a)?.credits || 0)

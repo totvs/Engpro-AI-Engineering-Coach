@@ -576,3 +576,94 @@ describe('getAiCredits — dailyTokensByWorkspace', () => {
     expect(ws.byWorkspace['proj-a'][dayIdx]).toBe(1500);
   });
 });
+
+/* ── Direct-credit billing (Kiro-style harnesses) ────────────────── */
+
+describe('direct-credit billing (creditsUsed field)', () => {
+  function kiroSess(requests: SessionRequest[]): Session {
+    return createSession({
+      sessionId: `kiro-${Math.random().toString(36).slice(2, 8)}`,
+      workspaceId: 'ws-kiro',
+      workspaceName: 'kiro-proj',
+      harness: 'Kiro',
+      requests,
+    });
+  }
+
+  it('uses creditsUsed directly when present, without needing token counts', () => {
+    const sessions = [kiroSess([
+      createRequest({
+        messageText: 'build a feature',
+        responseText: 'done',
+        requestId: 'kiro-1',
+        timestamp: BASE_TS,
+        modelId: 'claude-sonnet-4.5',
+        creditsUsed: 10.22,
+      }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    expect(data.totalRequests).toBe(1);
+    expect(data.countedRequests).toBe(1);
+    expect(data.missingPct).toBe(0);
+    expect(data.totalCredits).toBeCloseTo(10.22);
+    // No token data — these stay zero
+    expect(data.totalInputTokens).toBe(0);
+    expect(data.totalOutputTokens).toBe(0);
+  });
+
+  it('mixes direct-credit and token-based requests in the same session', () => {
+    const sessions = [
+      kiroSess([
+        createRequest({
+          messageText: 'kiro task',
+          responseText: 'done',
+          requestId: 'kiro-2',
+          timestamp: BASE_TS,
+          modelId: 'claude-sonnet-4.5',
+          creditsUsed: 5.0,
+        }),
+      ]),
+      sess([
+        req({ requestId: 'claude-1', promptTokens: 1000, completionTokens: 500, modelId: 'claude-sonnet-4' }),
+      ]),
+    ];
+    const data = new Analyzer(sessions).getAiCredits();
+    expect(data.totalRequests).toBe(2);
+    expect(data.countedRequests).toBe(2);
+    expect(data.missingPct).toBe(0);
+    // totalCredits = kiro direct (5.0) + claude from tokens (> 0)
+    expect(data.totalCredits).toBeGreaterThan(5.0);
+  });
+
+  it('treats requests with creditsUsed=0 as missing (not as covered zero-cost)', () => {
+    // A zero creditsUsed value is ambiguous (absent data vs. genuinely free).
+    // The fast-path requires creditsUsed > 0; zero falls through to token logic.
+    const sessions = [kiroSess([
+      createRequest({
+        messageText: 'test',
+        responseText: 'test',
+        requestId: 'kiro-zero',
+        timestamp: BASE_TS,
+        modelId: 'claude-sonnet-4.5',
+        creditsUsed: 0,
+      }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    // Falls through to token path — null tokens → missing
+    expect(data.countedRequests).toBe(0);
+    expect(data.missingPct).toBe(100);
+  });
+
+  it('aggregates per-model credit totals correctly for direct-credit requests', () => {
+    const sessions = [kiroSess([
+      createRequest({ messageText: 'a', responseText: 'b', requestId: 'k1', timestamp: BASE_TS,       modelId: 'claude-sonnet-4.5', creditsUsed: 3.0 }),
+      createRequest({ messageText: 'c', responseText: 'd', requestId: 'k2', timestamp: BASE_TS + 1000, modelId: 'claude-sonnet-4.5', creditsUsed: 7.5 }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    const modelEntry = data.costByModel['claude-sonnet-4.5'];
+    expect(modelEntry).toBeDefined();
+    expect(modelEntry.requests).toBe(2);
+    expect(modelEntry.countedRequests).toBe(2);
+    expect(modelEntry.credits).toBeCloseTo(10.5);
+  });
+});
