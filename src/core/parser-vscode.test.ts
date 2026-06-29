@@ -821,3 +821,76 @@ describe('findVsCodeDirs — VS Code Server', () => {
     }
   });
 });
+
+describe('parseSessionFile — serverReportedCredits', () => {
+  function withChatSession(requests: unknown[], run: (filePath: string) => void): void {
+    const data = { sessionId: 'sess-sc', requesterUsername: 'u', responderUsername: 'b', requests };
+    withTempFile('chat.json', JSON.stringify(data), run);
+  }
+
+  it('extracts credits from a standard details string', () => {
+    const reqs = [{
+      requestId: 'r1', timestamp: 1000, message: { text: 'hi' }, response: [],
+      result: { metadata: { promptTokens: 90317, outputTokens: 439 }, details: 'Claude Sonnet 4.6 \u2022 158.0 credits' },
+    }];
+    withChatSession(reqs, (filePath) => {
+      const sess = parseSessionFile(filePath, 'ws', 'wp', 'VS Code');
+      expect(sess?.requests[0].serverReportedCredits).toBe(158.0);
+    });
+  });
+
+  it('extracts fractional credits', () => {
+    const reqs = [{
+      requestId: 'r1', timestamp: 1000, message: { text: 'hi' }, response: [],
+      result: { metadata: { promptTokens: 1000, outputTokens: 100 }, details: 'Claude Opus 4.6 \u2022 59.8 credits' },
+    }];
+    withChatSession(reqs, (filePath) => {
+      const sess = parseSessionFile(filePath, 'ws', 'wp', 'VS Code');
+      expect(sess?.requests[0].serverReportedCredits).toBe(59.8);
+    });
+  });
+
+  it('handles thousands separator in the credit value', () => {
+    const reqs = [{
+      requestId: 'r1', timestamp: 1000, message: { text: 'hi' }, response: [],
+      result: { metadata: { promptTokens: 1000, outputTokens: 100 }, details: 'Claude Sonnet 4.6 \u2022 1,234.5 credits' },
+    }];
+    withChatSession(reqs, (filePath) => {
+      const sess = parseSessionFile(filePath, 'ws', 'wp', 'VS Code');
+      expect(sess?.requests[0].serverReportedCredits).toBe(1234.5);
+    });
+  });
+
+  it('returns undefined when details field is absent', () => {
+    const reqs = [{
+      requestId: 'r1', timestamp: 1000, message: { text: 'hi' }, response: [],
+      result: { metadata: { promptTokens: 100, outputTokens: 20 } },
+    }];
+    withChatSession(reqs, (filePath) => {
+      const sess = parseSessionFile(filePath, 'ws', 'wp', 'VS Code');
+      expect(sess?.requests[0].serverReportedCredits).toBeUndefined();
+    });
+  });
+
+  it('returns undefined when details has no bullet+credits pattern', () => {
+    const reqs = [{
+      requestId: 'r1', timestamp: 1000, message: { text: 'hi' }, response: [],
+      result: { metadata: { promptTokens: 100, outputTokens: 20 }, details: 'Claude Sonnet 4.6' },
+    }];
+    withChatSession(reqs, (filePath) => {
+      const sess = parseSessionFile(filePath, 'ws', 'wp', 'VS Code');
+      expect(sess?.requests[0].serverReportedCredits).toBeUndefined();
+    });
+  });
+
+  it('returns undefined for zero credits', () => {
+    const reqs = [{
+      requestId: 'r1', timestamp: 1000, message: { text: 'hi' }, response: [],
+      result: { metadata: { promptTokens: 100, outputTokens: 20 }, details: 'Claude Sonnet 4.6 \u2022 0 credits' },
+    }];
+    withChatSession(reqs, (filePath) => {
+      const sess = parseSessionFile(filePath, 'ws', 'wp', 'VS Code');
+      expect(sess?.requests[0].serverReportedCredits).toBeUndefined();
+    });
+  });
+});

@@ -82,6 +82,7 @@ interface AiCreditRpcData {
   missingPct: number;
   avgCreditsPerRequest: number;
   avgCreditsPerDay: number;
+  totalServerReportedCredits: number;
   costByModel: Record<string, {
     requests: number; countedRequests: number;
     partialRequests: number; pendingRequests: number; noDataRequests: number;
@@ -89,6 +90,7 @@ interface AiCreditRpcData {
     uncachedInputTokens: number; inputTokens: number; outputTokens: number;
     cacheReadTokens: number; cacheWriteTokens: number;
     credits: number; missingPct: number;
+    serverReportedCredits: number;
     harnesses: string[];
   }>;
   daily: { labels: string[]; credits: number[]; cumulative: number[]; byModel: Record<string, number[]> };
@@ -105,6 +107,7 @@ interface AiCreditRpcData {
     workspace: string;
     harness: string;
     fullPrompt: string;
+    serverReportedCredits?: number;
   }>;
 }
 
@@ -546,8 +549,9 @@ export async function renderOutput(container: HTMLElement, currentFilter: DateFi
     const hiddenModelCount = modelEntries.length - visibleModelEntries.length;
     const anyCached = visibleModelEntries.some(([, info]) => (info.cacheReadTokens + info.cacheWriteTokens) > 0);
     const anyCredits = visibleModelEntries.some(([, info]) => info.credits > 0);
+    const anyServerCredits = visibleModelEntries.some(([, info]) => (info.serverReportedCredits ?? 0) > 0);
     render(html`
-      <table class="data-table"><thead><tr><th>Model</th><th>Source</th><th>Requests</th><th>Input Tokens</th>${anyCached && html`<th title="Cached input tokens (read + write).">Cached</th>`}<th>Output Tokens</th>${anyCredits && html`<th title="AI credits charged for this model.">Credits</th>`}<th>Data</th></tr></thead><tbody>
+      <table class="data-table"><thead><tr><th>Model</th><th>Source</th><th>Requests</th><th>Input Tokens</th>${anyCached && html`<th title="Cached input tokens (read + write).">Cached</th>`}<th>Output Tokens</th>${anyCredits && html`<th title="AI credits charged for this model.">Credits</th>`}${anyServerCredits && html`<th title="Credits reported by Copilot\u2019s billing server (from result.details). Reflects server-side accounting including cumulative input across all agentic rounds \u2014 informational only.">Server Credits</th>`}<th>Data</th></tr></thead><tbody>
         ${visibleModelEntries.map(([model, info]) => {
           const dataTag = info.finalizableRequests === 0 && info.requests > 0
             ? html`<span class="missing-badge-inline" title="No finalizable requests for this model \u2014 all are pending or from a source that doesn't record tokens.">N/A</span>`
@@ -556,6 +560,7 @@ export async function renderOutput(container: HTMLElement, currentFilter: DateFi
               : '\u2713';
           const cachedTotal = info.cacheReadTokens + info.cacheWriteTokens;
           const creditsDisplay = (Math.round(info.credits * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          const serverCreditsDisplay = (Math.round((info.serverReportedCredits ?? 0) * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
           return html`<tr>
             <td>${model}</td>
             <td>${(info.harnesses ?? []).map(h => html`<span class="harness-badge" style="--harness-color:${harnessColor(h)}" title=${h}>${h}</span> `)}</td>
@@ -564,6 +569,7 @@ export async function renderOutput(container: HTMLElement, currentFilter: DateFi
             ${anyCached && html`<td>${cachedTotal > 0 ? formatNum(cachedTotal) : html`<span class="missing-badge-inline">\u2014</span>`}</td>`}
             <td>${formatNum(info.outputTokens)}</td>
             ${anyCredits && html`<td>${info.credits > 0 ? creditsDisplay : html`<span class="missing-badge-inline">\u2014</span>`}</td>`}
+            ${anyServerCredits && html`<td>${(info.serverReportedCredits ?? 0) > 0 ? serverCreditsDisplay : html`<span class="missing-badge-inline">\u2014</span>`}</td>`}
             <td>${dataTag}${info.partialRequests > 0 && html` <span class="pending-badge" title=${formatNum(info.partialRequests) + ' output-only requests (input not captured) \u2014 output tokens shown but credits cannot be billed.'}>+${formatNum(info.partialRequests)} partial</span>`}${info.pendingRequests > 0 && html` <span class="pending-badge" title=${formatNum(info.pendingRequests) + ' requests in active/aborted sessions (excluded from missing %)'}>+${formatNum(info.pendingRequests)} pending</span>`}${info.noDataRequests > 0 && html` <span class="pending-badge" title=${formatNum(info.noDataRequests) + " requests where the harness/source did not record token data (excluded from missing %)"}>+${formatNum(info.noDataRequests)} no-data</span>`}</td>
           </tr>`;
         })}
@@ -617,8 +623,9 @@ export async function renderOutput(container: HTMLElement, currentFilter: DateFi
 
   function renderTopRequestsTable(target: HTMLElement, data: AiCreditRpcData): void {
     const anyCredits = data.topRequests.some(r => r.credits > 0);
+    const anyServerCredits = data.topRequests.some(r => (r.serverReportedCredits ?? 0) > 0);
     render(html`
-      <table class="data-table"><thead><tr><th>Date</th><th>Workspace</th><th>Source</th><th>Model</th><th>Total Tokens</th>${anyCredits && html`<th title="AI credits charged for this request.">Credits</th>`}<th>Prompt</th></tr></thead><tbody>
+      <table class="data-table"><thead><tr><th>Date</th><th>Workspace</th><th>Source</th><th>Model</th><th>Total Tokens</th>${anyCredits && html`<th title="AI credits charged for this request.">Credits</th>`}${anyServerCredits && html`<th title="Credits reported by Copilot\u2019s billing server (result.details). Reflects true server-side accounting \u2014 informational only.">Server Credits</th>`}<th>Prompt</th></tr></thead><tbody>
         ${data.topRequests.map(req => {
           const d = new Date(req.timestamp).toLocaleDateString();
           const aggregated = req.aggregationKind === 'session-aggregated';
@@ -631,9 +638,10 @@ export async function renderOutput(container: HTMLElement, currentFilter: DateFi
             : req.status === 'partial' ? html`<span class="missing-badge" title="Only output captured \u2014 total incomplete.">partial</span>`
             : html`<span class="missing-badge" title="No native token count.">missing</span>`;
           const creditsDisplay = (Math.round(req.credits * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+          const serverCreditsDisplay = (Math.round((req.serverReportedCredits ?? 0) * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
           const wsCell = req.workspace || html`<span class="missing-badge">unknown</span>`;
           const harnessCell = req.harness ? html`<span class="harness-badge" style="--harness-color:${harnessColor(req.harness)}" title=${req.harness}>${req.harness}</span>` : '';
-          return html`<tr><td>${d}</td><td>${wsCell}</td><td>${harnessCell}</td><td>${req.model}</td><td>${tokensCell}</td>${anyCredits && html`<td>${req.credits > 0 ? creditsDisplay : html`<span class="missing-badge-inline">\u2014</span>`}</td>`}<td><span class="prompt-preview-trigger" onclick=${(e: MouseEvent) => showPromptPopup(e, req.fullPrompt)}>${req.preview.slice(0, 50)}\u2026</span></td></tr>`;
+          return html`<tr><td>${d}</td><td>${wsCell}</td><td>${harnessCell}</td><td>${req.model}</td><td>${tokensCell}</td>${anyCredits && html`<td>${req.credits > 0 ? creditsDisplay : html`<span class="missing-badge-inline">\u2014</span>`}</td>`}${anyServerCredits && html`<td>${(req.serverReportedCredits ?? 0) > 0 ? serverCreditsDisplay : html`<span class="missing-badge-inline">\u2014</span>`}</td>`}<td><span class="prompt-preview-trigger" onclick=${(e: MouseEvent) => showPromptPopup(e, req.fullPrompt)}>${req.preview.slice(0, 50)}\u2026</span></td></tr>`;
         })}
       </tbody></table>
       ${data.topRequests.some(r => r.aggregationKind === 'session-aggregated') && html`<p class="credits-note"><span class="aggregated-badge">~value</span> = derived share of session-level totals (per-request data not reported by harness).</p>`}
@@ -651,11 +659,13 @@ export async function renderOutput(container: HTMLElement, currentFilter: DateFi
 
     const totalTokens = data.totalInputTokens + data.totalOutputTokens;
     const creditsRounded = Math.round(data.totalCredits * 100) / 100;
+    const serverCreditsRounded = Math.round((data.totalServerReportedCredits ?? 0) * 100) / 100;
 
     render(html`
       ${APPROXIMATION_NOTICE}
       <div class="stat-grid" id="creditStats">
         ${data.totalCredits > 0 && html`<${StatCard} label="Total AI Credits" value=${creditsRounded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} accent="var(--accent-yellow)" />`}
+        ${serverCreditsRounded > 0 && html`<${StatCard} label="Server Credits (Copilot)" value=${serverCreditsRounded.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} accent="var(--accent-orange, var(--accent-yellow))" title="Credits reported by Copilot's billing server (result.details). Reflects the true server-side accounting, including cumulative input tokens across all agentic rounds." />`}
         <${StatCard} label="Total Tokens" value=${formatNum(totalTokens)} accent="var(--accent-blue)" />
         <${StatCard} label="Input Tokens" value=${formatNum(data.totalInputTokens)} accent="var(--accent-green)" />
         <${StatCard} label="Output Tokens" value=${formatNum(data.totalOutputTokens)} accent="var(--accent-purple)" />

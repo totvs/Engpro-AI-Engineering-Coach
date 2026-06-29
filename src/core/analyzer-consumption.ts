@@ -99,6 +99,7 @@ interface AiCreditModelEntry {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   credits: number;
+  serverReportedCredits: number;
   harnesses: Set<string>;
 }
 
@@ -396,6 +397,7 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
       missingPct: computeMissingPct(reqs.length, summary.countedCount, summary.partialCount, summary.pendingCount, summary.noDataCount),
       avgCreditsPerRequest: summary.countedCount > 0 ? Math.round((summary.totalCredits / summary.countedCount) * 100) / 100 : 0,
       avgCreditsPerDay: Math.round((summary.totalCredits / Math.max(countedDays.size, 1)) * 100) / 100,
+      totalServerReportedCredits: Math.round(summary.totalServerReportedCredits * 100) / 100,
       costByModel: this.buildAiCreditCostByModel(summary.costByModel),
       daily: this.buildAiCreditSeries(summary.dailyMap, allModels, keys => fillDayRange(this.anchorFromDate(keys, f))),
       weekly: this.buildAiCreditSeries(summary.weeklyMap, allModels, fillWeekRange),
@@ -418,6 +420,7 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
     totalCacheReadTokens: number;
     totalCacheWriteTokens: number;
     totalCredits: number;
+    totalServerReportedCredits: number;
     countedCount: number;
     partialCount: number;
     pendingCount: number;
@@ -435,6 +438,7 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
       totalCacheReadTokens: 0,
       totalCacheWriteTokens: 0,
       totalCredits: 0,
+      totalServerReportedCredits: 0,
       countedCount: 0,
       partialCount: 0,
       pendingCount: 0,
@@ -462,8 +466,11 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
     };
     const harness = this.requestSessionMap.get(request)?.harness ?? 'unknown';
     this.tallyAiCreditTotals(summary, resolvedBilling);
-    this.updateAiCreditModelEntry(summary.costByModel, model, resolvedBilling, harness);
+    this.updateAiCreditModelEntry(summary.costByModel, model, resolvedBilling, harness, request.serverReportedCredits);
     this.addAiCreditSeriesPoint(summary, model, request, resolvedBilling);
+    if (request.serverReportedCredits) {
+      summary.totalServerReportedCredits += request.serverReportedCredits;
+    }
     summary.topRequests.push({
       timestamp: request.timestamp!,
       model,
@@ -476,6 +483,7 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
       workspace: this.requestSessionMap.get(request)?.workspaceName ?? '',
       harness: this.requestSessionMap.get(request)?.harness ?? 'unknown',
       fullPrompt: request.messageText,
+      serverReportedCredits: request.serverReportedCredits,
     });
   }
 
@@ -501,6 +509,7 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
     model: string,
     billing: RequestBilling,
     harness: string,
+    serverReportedCredits?: number,
   ): void {
     const entry = costByModel.get(model) ?? {
       requests: 0,
@@ -515,10 +524,14 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
       credits: 0,
+      serverReportedCredits: 0,
       harnesses: new Set<string>(),
     };
     entry.harnesses.add(harness);
     entry.requests++;
+    if (serverReportedCredits) {
+      entry.serverReportedCredits += serverReportedCredits;
+    }
     if (billing.status === 'complete') {
       entry.countedRequests++;
       entry.uncachedInputTokens += billing.uncachedInput;
@@ -647,6 +660,7 @@ export class ConsumptionAnalyzer extends AnalyzerBase {
         cacheReadTokens: Math.round(entry.cacheReadTokens),
         cacheWriteTokens: Math.round(entry.cacheWriteTokens),
         credits: entry.credits,
+        serverReportedCredits: entry.serverReportedCredits,
         missingPct: computeMissingPct(entry.requests, entry.countedRequests, entry.partialRequests, entry.pendingRequests, entry.noDataRequests),
         harnesses: Array.from(entry.harnesses).sort(),
       };

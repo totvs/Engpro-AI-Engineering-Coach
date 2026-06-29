@@ -667,3 +667,50 @@ describe('direct-credit billing (creditsUsed field)', () => {
     expect(modelEntry.credits).toBeCloseTo(10.5);
   });
 });
+
+/* ── serverReportedCredits passthrough ───────────────────────────── */
+
+describe('getAiCredits — serverReportedCredits passthrough', () => {
+  it('accumulates serverReportedCredits in totalServerReportedCredits without affecting credits', () => {
+    const sessions = [sess([
+      req({ requestId: 'r1', promptTokens: 90317, completionTokens: 26548,
+        modelId: 'claude-sonnet-4.6', serverReportedCredits: 158.0 }),
+      req({ requestId: 'r2', promptTokens: 10000, completionTokens: 5000,
+        modelId: 'claude-sonnet-4.6' }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    // totalServerReportedCredits = 158 (only r1 has it)
+    expect(data.totalServerReportedCredits).toBeCloseTo(158.0);
+    // Existing credits calculation is unchanged (token-based)
+    expect(data.totalCredits).toBeGreaterThan(0);
+    expect(data.totalCredits).not.toBeCloseTo(158.0);
+  });
+
+  it('surfaces serverReportedCredits per model', () => {
+    const sessions = [sess([
+      req({ requestId: 'r1', promptTokens: 90317, completionTokens: 26548,
+        modelId: 'claude-sonnet-4.6', serverReportedCredits: 158.0 }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    expect(data.costByModel['claude-sonnet-4.6'].serverReportedCredits).toBeCloseTo(158.0);
+  });
+
+  it('surfaces serverReportedCredits on topRequests entries', () => {
+    const sessions = [sess([
+      req({ requestId: 'r1', promptTokens: 90317, completionTokens: 26548,
+        modelId: 'claude-sonnet-4.6', serverReportedCredits: 158.0 }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    const entry = data.topRequests.find(r => r.serverReportedCredits != null);
+    expect(entry?.serverReportedCredits).toBeCloseTo(158.0);
+  });
+
+  it('returns totalServerReportedCredits=0 when no requests have the field', () => {
+    const sessions = [sess([
+      req({ requestId: 'r1', promptTokens: 1000, completionTokens: 500,
+        modelId: 'claude-sonnet-4.6' }),
+    ])];
+    const data = new Analyzer(sessions).getAiCredits();
+    expect(data.totalServerReportedCredits).toBe(0);
+  });
+});

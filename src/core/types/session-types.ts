@@ -97,6 +97,12 @@ export interface SessionRequest {
    *  value directly instead of computing credits from token counts. The field
    *  represents the actual billing charge for this single turn/request. */
   creditsUsed?: number;
+  /** Server-reported credit value parsed from `result.details` (e.g. "Claude Sonnet 4.6 • 158.0 credits").
+   *  Informational only — not used in any billing or coverage calculations.
+   *  For VS Code agentic sessions this reflects the true server-side accounting
+   *  (cumulative across all tool-calling rounds), which the extension cannot
+   *  reproduce because cumulative input tokens are not persisted to session files. */
+  serverReportedCredits?: number;
   /** Per-request finalization state — distinguishes requests that never had
    *  a chance to produce token data (still in-flight, or completed with an
    *  error like cancellation, network failure, length limit) and requests

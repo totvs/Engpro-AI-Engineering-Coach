@@ -860,6 +860,20 @@ function computeEndState(
   return hasAgenticMetadata ? 'no-data' : undefined;
 }
 
+/** Parses the server-reported credit value from `result.details`.
+ *  The field looks like `"Claude Sonnet 4.6 • 158.0 credits"` and is written
+ *  by the Copilot extension after the server returns the billing summary.
+ *  Returns `undefined` when absent, unparseable, or zero. */
+function extractServerReportedCredits(resultObj: ParsedResultMetadata['resultObj']): number | undefined {
+  if (!resultObj) return undefined;
+  const details = resultObj.details;
+  if (typeof details !== 'string' || !details) return undefined;
+  const m = details.match(/•\s*([\d,]+(?:\.\d+)?)\s*credits?\s*$/i);
+  if (!m) return undefined;
+  const val = parseFloat(m[1].replace(/,/g, ''));
+  return val > 0 ? val : undefined;
+}
+
 function extractCompaction(meta: ParsedResultMetadata['meta']): import('./types').CompactionEvent | null {
   const summaries = meta.summaries;
   if (!Array.isArray(summaries) || summaries.length === 0) return null;
@@ -945,6 +959,7 @@ function parseRawRequest(req: RawRequest): SessionRequest {
     todoSnapshot: extractTodoSnapshot(result),
     reasoningEffort: extractReasoningEffortFromModelId(req.modelId || ''),
     endState,
+    serverReportedCredits: extractServerReportedCredits(resultObj),
   });
 }
 

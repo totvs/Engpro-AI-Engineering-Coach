@@ -195,6 +195,10 @@ export interface AiCreditModelBreakdown {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   credits: number;
+  /** Sum of server-reported credits for requests that have `result.details` with a billing summary.
+   *  Informational only — reflects Copilot's server-side accounting (accounts for multi-round
+   *  agentic input that is not captured in the local session files). 0 when unavailable. */
+  serverReportedCredits: number;
   /** % of *finalizable* requests for this model with no token data (denominator excludes pending + no-data, same as Token Coverage). */
   missingPct: number;
   /** Number of finalizable requests (`requests - pendingRequests - noDataRequests`).
@@ -229,6 +233,9 @@ export interface AiCreditData {
   missingPct: number;
   avgCreditsPerRequest: number;
   avgCreditsPerDay: number;
+  /** Sum of server-reported credits parsed from `result.details` across all VS Code requests in the period.
+   *  Informational only — not used in billing math. 0 when no requests carry this field. */
+  totalServerReportedCredits: number;
   costByModel: Record<string, AiCreditModelBreakdown>;
   daily: { labels: string[]; credits: number[]; cumulative: number[]; byModel: Record<string, number[]> };
   weekly: { labels: string[]; credits: number[]; cumulative: number[]; byModel: Record<string, number[]> };
@@ -252,6 +259,8 @@ export interface AiCreditData {
     workspace: string;
     harness: string;
     fullPrompt: string;
+    /** Server-reported credit value from `result.details`, when available. Informational only. */
+    serverReportedCredits?: number;
   }>;
 }
 
