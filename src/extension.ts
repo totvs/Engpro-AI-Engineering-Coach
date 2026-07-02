@@ -26,6 +26,8 @@ import { panelCache } from './webview/panel-cache';
 import { registerTools } from './mcp/tools';
 import { registerChatParticipant } from './chat/participant';
 import { exportSummaryFiles } from './summary-export-vscode';
+import { performSync } from './core/sync-orchestration';
+import type { SyncConfig } from './core/sync-client';
 
 type PanelModule = typeof import('./webview/panel');
 let panelModulePromise: Promise<PanelModule> | null = null;
@@ -105,6 +107,18 @@ async function reviewPendingTrust(context: vscode.ExtensionContext): Promise<Set
   return approved;
 }
 
+/** Read aiEngineerCoach.sync.* settings from VS Code configuration. */
+function getSyncConfig(): SyncConfig {
+  const cfg = vscode.workspace.getConfiguration('aiEngineerCoach.sync');
+  return {
+    enabled: cfg.get<boolean>('enabled', false),
+    backendUrl: cfg.get<string>('backendUrl', ''),
+    ingestToken: cfg.get<string>('ingestToken', ''),
+    userId: cfg.get<string>('userId', ''),
+    area: cfg.get<string>('area', '') || undefined,
+  };
+}
+
 export function activate(context: vscode.ExtensionContext) {
   installRuntimeDebugHooks();
   runtimeDebug('extension', 'activate', `runtimeLog=${getRuntimeDebugLogPath()}`);
@@ -179,6 +193,10 @@ export function activate(context: vscode.ExtensionContext) {
       // Gate dashboard creation behind the approval review.
       if (getPending().length > 0) await promptAndReload();
       const { DashboardPanel } = await loadPanelModule();
+      // Register a one-shot sync after the panel finishes loading its data.
+      panelCache.onNextStore(analyzer => {
+        void performSync(analyzer, getSyncConfig(), msg => outputChannel.appendLine(msg));
+      });
       DashboardPanel.createOrShow(context.extensionUri, context);
     }),
     vscode.commands.registerCommand('aiEngineerCoach.reload', async () => {
@@ -186,6 +204,10 @@ export function activate(context: vscode.ExtensionContext) {
       await ready;
       if (getPending().length > 0) await promptAndReload();
       const { DashboardPanel } = await loadPanelModule();
+      // Register a one-shot sync that fires when the reload finishes.
+      panelCache.onNextStore(analyzer => {
+        void performSync(analyzer, getSyncConfig(), msg => outputChannel.appendLine(msg));
+      });
       if (DashboardPanel.current) {
         DashboardPanel.current.reload(true);
       } else {
@@ -231,6 +253,17 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       await promptAndReload();
+    }),
+    vscode.commands.registerCommand('aiEngineerCoach.syncNow', async () => {
+      runtimeDebug('extension', 'command-sync-now');
+      await ready;
+      const analyzer = panelCache.analyzerInstance;
+      if (!analyzer) {
+        outputChannel.appendLine('Sync: no data loaded yet — open the dashboard first.');
+        return;
+      }
+      outputChannel.appendLine('Sync: starting manual sync…');
+      await performSync(analyzer, getSyncConfig(), msg => outputChannel.appendLine(msg));
     }),
   );
 

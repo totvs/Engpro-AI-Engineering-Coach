@@ -68,8 +68,43 @@
         "command": "aiEngineerCoach.reviewLocalRules",
         "title": "AI Engineer Coach: Review Local Rule Approvals",
         "icon": "$(shield)"
+      },
+      {
+        "command": "aiEngineerCoach.syncNow",
+        "title": "AI Engineer Coach: Sync Now",
+        "icon": "$(cloud-upload)"
       }
     ],
+    "configuration": {
+      "title": "AI Engineer Coach",
+      "properties": {
+        "aiEngineerCoach.sync.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable opt-in sync of analyzed data to the backend. Requires backendUrl, ingestToken, and userId to be set."
+        },
+        "aiEngineerCoach.sync.backendUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Base URL of the backend ingest endpoint (e.g. https://example.com). No trailing slash needed."
+        },
+        "aiEngineerCoach.sync.ingestToken": {
+          "type": "string",
+          "default": "",
+          "description": "Bearer token used to authenticate with the backend ingest endpoint. Treated as a secret — never logged."
+        },
+        "aiEngineerCoach.sync.userId": {
+          "type": "string",
+          "default": "",
+          "description": "User identifier sent with each snapshot to associate data on the backend."
+        },
+        "aiEngineerCoach.sync.area": {
+          "type": "string",
+          "default": "",
+          "description": "Optional area hint included in the snapshot payload. The backend resolves the actual area server-side."
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
