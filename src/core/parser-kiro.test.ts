@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { describe, it, expect } from 'vitest';
-import { findKiroDirs, parseKiroSessions } from './parser-kiro';
+import { findKiroDirs, parseKiroSessions, findKiroCliDirs, parseKiroCliSessions } from './parser-kiro';
 
 // ---- Test helpers ----
 
@@ -426,6 +426,319 @@ describe('findKiroDirs', () => {
     delete process.env.USERPROFILE;
     try {
       expect(findKiroDirs()).toEqual([]);
+    } finally {
+      if (origHome !== undefined) process.env.HOME = origHome;
+      if (origUserProfile !== undefined) process.env.USERPROFILE = origUserProfile;
+    }
+  });
+});
+
+// ---- Kiro CLI helpers ----
+
+interface CliSessionJsonOptions {
+  session_id?: string;
+  cwd?: string;
+  title?: string;
+  created_at?: string;
+  session_created_reason?: string;
+}
+
+interface CliEnvelope {
+  version: string;
+  kind: string;
+  data: Record<string, unknown>;
+}
+
+/**
+ * Creates a temporary Kiro CLI sessions directory, writes the provided session
+ * files, runs the callback with the cli root path, then cleans up.
+ */
+function withKiroCliSession(
+  sessionJson: CliSessionJsonOptions,
+  messages: CliEnvelope[],
+  run: (cliRoot: string) => void,
+): void {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiro-cli-parser-test-'));
+  const cliRoot = path.join(tmpRoot, 'cli');
+  fs.mkdirSync(cliRoot, { recursive: true });
+
+  const sessionId = sessionJson.session_id || 'aaaabbbb-cccc-dddd-eeee-111122223333';
+  fs.writeFileSync(path.join(cliRoot, `${sessionId}.json`), JSON.stringify(sessionJson), 'utf-8');
+  const jsonl = messages.map(m => JSON.stringify(m)).join('\n');
+  fs.writeFileSync(path.join(cliRoot, `${sessionId}.jsonl`), jsonl, 'utf-8');
+
+  try {
+    run(cliRoot);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+/** Builds a minimal valid CLI turn: Prompt → AssistantMessage */
+function makeCliTurn(opts: {
+  userContent: string;
+  assistantContent: string;
+  messageId?: string;
+  timestamp?: number;
+  toolUses?: Array<{ name: string; input: Record<string, unknown> }>;
+}): CliEnvelope[] {
+  const messageId = opts.messageId || 'msg-user-001';
+  const ts = opts.timestamp ?? 1783021731;
+
+  const assistantContent: Array<Record<string, unknown>> = [
+    { kind: 'text', data: opts.assistantContent },
+  ];
+  for (const t of opts.toolUses ?? []) {
+    assistantContent.push({
+      kind: 'toolUse',
+      data: { toolUseId: `tooluse-${t.name}`, name: t.name, input: t.input },
+    });
+  }
+
+  return [
+    {
+      version: 'v1',
+      kind: 'Prompt',
+      data: {
+        message_id: messageId,
+        content: [{ kind: 'text', data: opts.userContent }],
+        meta: { timestamp: ts },
+      },
+    },
+    {
+      version: 'v1',
+      kind: 'AssistantMessage',
+      data: {
+        message_id: 'msg-assistant-001',
+        content: assistantContent,
+      },
+    },
+  ];
+}
+
+// ---- Kiro CLI tests ----
+
+describe('parseKiroCliSessions', () => {
+  it('parses a basic single-turn CLI session', () => {
+    const sessionId = 'aaaabbbb-cccc-dddd-eeee-111122223333';
+    const messages = makeCliTurn({ userContent: 'hello from cli', assistantContent: 'hi back' });
+    withKiroCliSession({ session_id: sessionId, cwd: '/home/user/my-project' }, messages, (cliRoot) => {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions).toHaveLength(1);
+      const s = sessions[0];
+      expect(s.harness).toBe('Kiro CLI');
+      expect(s.location).toBe('terminal');
+      expect(s.workspaceName).toBe('my-project');
+      expect(s.requests).toHaveLength(1);
+      expect(s.requests[0].messageText).toBe('hello from cli');
+    });
+  });
+
+  it('assigns correct workspaceId based on cwd hash', () => {
+    const messages = makeCliTurn({ userContent: 'x', assistantContent: 'y' });
+    withKiroCliSession({ cwd: '/home/user/project-a' }, messages, (cliRoot) => {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions[0].workspaceId).toMatch(/^kiro-cli-[a-f0-9]{16}$/);
+    });
+  });
+
+  it('groups sessions from the same cwd under the same workspaceId', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiro-cli-group-test-'));
+    const cliRoot = path.join(tmpRoot, 'cli');
+    fs.mkdirSync(cliRoot, { recursive: true });
+
+    const cwd = '/home/user/shared-project';
+    const turn = makeCliTurn({ userContent: 'q', assistantContent: 'a' });
+    for (const [sid, mid] of [['id-111', 'msg-a'], ['id-222', 'msg-b']] as const) {
+      fs.writeFileSync(path.join(cliRoot, `${sid}.json`), JSON.stringify({ session_id: sid, cwd }), 'utf-8');
+      const envelopes = [
+        { ...turn[0], data: { ...turn[0].data, message_id: mid } },
+        turn[1],
+      ];
+      fs.writeFileSync(path.join(cliRoot, `${sid}.jsonl`), envelopes.map(e => JSON.stringify(e)).join('\n'), 'utf-8');
+    }
+
+    try {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions).toHaveLength(2);
+      expect(sessions[0].workspaceId).toBe(sessions[1].workspaceId);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks write tool edited files', () => {
+    const messages = makeCliTurn({
+      userContent: 'create a file',
+      assistantContent: 'done',
+      toolUses: [{ name: 'write', input: { command: 'create', path: 'src/index.ts', content: 'export {}' } }],
+    });
+    withKiroCliSession({ cwd: '/home/user/proj' }, messages, (cliRoot) => {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions[0].requests[0].editedFiles).toContain('src/index.ts');
+    });
+  });
+
+  it('tracks read tool referenced files', () => {
+    const messages = makeCliTurn({
+      userContent: 'read a file',
+      assistantContent: 'ok',
+      toolUses: [{
+        name: 'read',
+        input: { operations: [{ mode: 'Line', path: 'src/utils.ts' }] },
+      }],
+    });
+    withKiroCliSession({ cwd: '/home/user/proj' }, messages, (cliRoot) => {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions[0].requests[0].referencedFiles).toContain('src/utils.ts');
+    });
+  });
+
+  it('parses multi-turn session correctly', () => {
+    const t1 = makeCliTurn({ userContent: 'first', assistantContent: 'reply1', messageId: 'msg-1', timestamp: 1783000000 });
+    const t2 = makeCliTurn({ userContent: 'second', assistantContent: 'reply2', messageId: 'msg-2', timestamp: 1783001000 });
+    withKiroCliSession({ cwd: '/home/user/proj' }, [...t1, ...t2], (cliRoot) => {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions[0].requests).toHaveLength(2);
+      expect(sessions[0].requests[0].messageText).toBe('first');
+      expect(sessions[0].requests[1].messageText).toBe('second');
+    });
+  });
+
+  it('converts timestamp from seconds to milliseconds', () => {
+    const tsSeconds = 1783021731;
+    const messages = makeCliTurn({ userContent: 'ts test', assistantContent: 'ok', timestamp: tsSeconds });
+    withKiroCliSession({ cwd: '/home/user/proj' }, messages, (cliRoot) => {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions[0].requests[0].timestamp).toBe(tsSeconds * 1000);
+    });
+  });
+
+  it('returns empty array for directory with no .json files', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiro-cli-empty-test-'));
+    try {
+      const sessions = parseKiroCliSessions(tmpRoot);
+      expect(sessions).toHaveLength(0);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips session when .jsonl file is missing', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kiro-cli-nojsonl-test-'));
+    const cliRoot = path.join(tmpRoot, 'cli');
+    fs.mkdirSync(cliRoot, { recursive: true });
+    // Write only .json, no .jsonl
+    fs.writeFileSync(path.join(cliRoot, 'orphan-id.json'), JSON.stringify({ session_id: 'orphan-id', cwd: '/x' }), 'utf-8');
+    try {
+      const sessions = parseKiroCliSessions(cliRoot);
+      expect(sessions).toHaveLength(0);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('credits and elapsed are undefined when session_state is absent', () => {
+    const messages = makeCliTurn({ userContent: 'q', assistantContent: 'a' });
+    withKiroCliSession({ cwd: '/home/user/proj' }, messages, (cliRoot) => {
+      const req = parseKiroCliSessions(cliRoot)[0].requests[0];
+      // No session_state in the fixture JSON → billing lookup returns nothing.
+      expect(req.creditsUsed).toBeUndefined();
+      expect(req.totalElapsed).toBeNull();
+      // Token fields are never populated for Kiro CLI.
+      expect(req.promptTokens).toBeNull();
+      expect(req.completionTokens).toBeNull();
+      expect(req.cacheReadTokens).toBeNull();
+      expect(req.cacheWriteTokens).toBeNull();
+    });
+  });
+
+  it('extracts credits and elapsed from session_state billing', () => {
+    const promptMsgId = 'prompt-billing-test-id';
+    const messages = makeCliTurn({
+      userContent: 'do work',
+      assistantContent: 'done',
+      messageId: promptMsgId,
+    });
+    // Embed session_state with one turn's billing keyed by promptMsgId.
+    const sessionJson = {
+      session_id: 'aaaabbbb-cccc-dddd-eeee-111122223333',
+      cwd: '/home/user/proj',
+      session_state: {
+        version: 'v1',
+        conversation_metadata: {
+          user_turn_metadatas: [
+            {
+              message_ids: [promptMsgId, 'msg-assistant-001'],
+              turn_duration: { secs: 42, nanos: 500000000 },
+              metering_usage: [
+                { value: 0.25, unit: 'credit', unitPlural: 'credits' },
+                { value: 0.10, unit: 'credit', unitPlural: 'credits' },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    // Also embed model info so we verify both billing and model extraction together.
+    (sessionJson as Record<string, unknown>).session_state = {
+      ...(sessionJson.session_state as Record<string, unknown>),
+      rts_model_state: {
+        model_info: { model_id: 'claude-sonnet-4.5', model_name: 'claude-sonnet-4.5' },
+      },
+    };
+    withKiroCliSession(sessionJson as Parameters<typeof withKiroCliSession>[0], messages, (cliRoot) => {
+      const req = parseKiroCliSessions(cliRoot)[0].requests[0];
+      expect(req.creditsUsed).toBeCloseTo(0.35);
+      expect(req.totalElapsed).toBe(42500); // 42s + 500ms
+      expect(req.modelId).toBe('claude-sonnet-4.5');
+      expect(req.promptTokens).toBeNull();
+    });
+  });
+
+  it('extracts modelId from session_state.rts_model_state.model_info.model_id', () => {
+    const messages = makeCliTurn({ userContent: 'q', assistantContent: 'a' });
+    const sessionJson = {
+      cwd: '/home/user/proj',
+      session_state: {
+        rts_model_state: {
+          model_info: { model_id: 'claude-opus-4', model_name: 'Claude Opus 4' },
+        },
+      },
+    };
+    withKiroCliSession(sessionJson as Parameters<typeof withKiroCliSession>[0], messages, (cliRoot) => {
+      const req = parseKiroCliSessions(cliRoot)[0].requests[0];
+      expect(req.modelId).toBe('claude-opus-4');
+    });
+  });
+
+  it('modelId is empty string when session_state has no rts_model_state', () => {
+    const messages = makeCliTurn({ userContent: 'q', assistantContent: 'a' });
+    withKiroCliSession({ cwd: '/home/user/proj' }, messages, (cliRoot) => {
+      const req = parseKiroCliSessions(cliRoot)[0].requests[0];
+      expect(req.modelId).toBe('');
+    });
+  });
+
+  it('ignores malformed session_state without throwing', () => {
+    const messages = makeCliTurn({ userContent: 'q', assistantContent: 'a' });
+    const sessionJson = { cwd: '/home/user/proj', session_state: 'not-an-object' };
+    withKiroCliSession(sessionJson as Parameters<typeof withKiroCliSession>[0], messages, (cliRoot) => {
+      expect(() => parseKiroCliSessions(cliRoot)).not.toThrow();
+      const req = parseKiroCliSessions(cliRoot)[0].requests[0];
+      expect(req.creditsUsed).toBeUndefined();
+    });
+  });
+});
+
+describe('findKiroCliDirs', () => {
+  it('returns empty array when HOME is not set', () => {
+    const origHome = process.env.HOME;
+    const origUserProfile = process.env.USERPROFILE;
+    delete process.env.HOME;
+    delete process.env.USERPROFILE;
+    try {
+      expect(findKiroCliDirs()).toEqual([]);
     } finally {
       if (origHome !== undefined) process.env.HOME = origHome;
       if (origUserProfile !== undefined) process.env.USERPROFILE = origUserProfile;

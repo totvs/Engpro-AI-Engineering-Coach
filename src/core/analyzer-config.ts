@@ -501,6 +501,7 @@ export class ConfigAnalyzer extends AnalyzerBase {
         path.join(ws.rootPath, 'mcp.json'),
         path.join(ws.rootPath, '.claude', 'mcp_servers.json'),
         path.join(ws.rootPath, '.cursor', 'mcp.json'),
+        path.join(ws.rootPath, '.kiro', 'settings', 'mcp.json'),
       ];
       if (mcpPaths.some(p => safeFileExists(p))) {
         mcpFound = true;

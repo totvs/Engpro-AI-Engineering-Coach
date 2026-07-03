@@ -48,6 +48,20 @@ describe('resolveWorkspaceRoot', () => {
     const root = makeTempDir();
     expect(resolveWorkspaceRoot('codex-proj-1234', { id: 'codex-proj-1234', name: 'proj', path: root })).toBe(root);
   });
+
+  it('uses existing Kiro panel workspace paths as root paths', () => {
+    const root = makeTempDir();
+    expect(resolveWorkspaceRoot('kiro-abc123def456', { id: 'kiro-abc123def456', name: 'my-project', path: root })).toBe(root);
+  });
+
+  it('uses existing Kiro CLI workspace paths as root paths', () => {
+    const root = makeTempDir();
+    expect(resolveWorkspaceRoot('kiro-cli-1234abcd5678ef90', { id: 'kiro-cli-1234abcd5678ef90', name: 'my-project', path: root })).toBe(root);
+  });
+
+  it('returns null for kiro- id when path does not exist', () => {
+    expect(resolveWorkspaceRoot('kiro-abc123def456', { id: 'kiro-abc123def456', name: 'gone', path: '/nonexistent/path/that/does/not/exist' })).toBeNull();
+  });
 });
 
 describe('scanConfigFiles', () => {

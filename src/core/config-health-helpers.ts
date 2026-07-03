@@ -41,6 +41,11 @@ const KNOWN_FILES: FilePattern[] = [
   { relativePath: 'CLAUDE.local.md', kind: 'claude-md' },
   { relativePath: '.cursorrules', kind: 'other' },
   { relativePath: '.gemini/settings.json', kind: 'other' },
+  { relativePath: '.kiro/skills', kind: 'skill', isDir: true, dirGlob: /SKILL\.md$/i, recurse: true },
+  { relativePath: '.kiro/agents', kind: 'agent', isDir: true, dirGlob: /\.md$/i, recurse: true, fileValidator: isAgentProfileFile},
+  { relativePath: '.kiro/hooks', kind: 'hook-config', isDir: true, dirGlob: /\.json$/i, recurse: true },
+  { relativePath: '.kiro/prompts', kind: 'prompt', isDir: true, dirGlob: /\.prompt\.md$/i, recurse: true },
+
 ];
 
 const CLOUD_PATH_PATTERNS = [
@@ -76,7 +81,7 @@ export function resolveWorkspaceRoot(id: string, ws: Workspace): string | null {
   if (id.startsWith('claude-')) {
     return resolveClaudeRoot(ws.path);
   }
-  if (id.startsWith('codex-') || id.startsWith('opencode-')) {
+  if (id.startsWith('codex-') || id.startsWith('opencode-') || id.startsWith('kiro-')) {
     return fs.existsSync(ws.path) ? ws.path : null;
   }
   return resolveVsCodeRoot(ws.path) ?? resolveCLIRoot(ws.path);

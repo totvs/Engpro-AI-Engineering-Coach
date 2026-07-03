@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import { Workspace, Session } from './types';
 import { findClaudeDirs, parseClaudeSessions, parseClaudeSessionsAsync } from './parser-claude';
 import { findCodexDirs, parseCodexSessions } from './parser-codex';
-import { findKiroDirs, parseKiroSessions, parseKiroSessionsAsync } from './parser-kiro';
+import { findKiroDirs, parseKiroSessions, parseKiroSessionsAsync, findKiroCliDirs, parseKiroCliSessions, parseKiroCliSessionsAsync } from './parser-kiro';
 import { findOpenCodeDirs, parseOpenCodeSessions } from './parser-opencode';
 
 type WorkspaceMap = Map<string, Workspace>;
@@ -86,6 +86,22 @@ const EXTERNAL_HARNESSES: ExternalHarnessCollector[] = [
       }
     },
   },
+  {
+    name: 'Kiro CLI',
+    collectSync(ctx) {
+      for (const cliDir of findKiroCliDirs()) {
+        for (const session of parseKiroCliSessions(cliDir)) addSession(ctx.workspaces, ctx.sessions, session, cliDir);
+      }
+    },
+    async collectAsync(ctx, reportDetail) {
+      for (const cliDir of findKiroCliDirs()) {
+        const results = await parseKiroCliSessionsAsync(cliDir, (idx, total, name) => {
+          reportDetail?.(`${idx}/${total}: ${name}`);
+        });
+        for (const session of results) addSession(ctx.workspaces, ctx.sessions, session, cliDir);
+      }
+    },
+  },
 ];
 
 export interface ExternalHarnessProgressHandlers {
@@ -105,7 +121,7 @@ export function hasExternalHarnessSources(): boolean {
   // string and probe relative paths (e.g. `.claude/projects`) under the current
   // working directory, which could report false positives. Bail out instead.
   if (!process.env.HOME && !process.env.USERPROFILE) return false;
-  return findClaudeDirs().length > 0 || findCodexDirs().length > 0 || findOpenCodeDirs().length > 0 || findKiroDirs().length > 0;
+  return findClaudeDirs().length > 0 || findCodexDirs().length > 0 || findOpenCodeDirs().length > 0 || findKiroDirs().length > 0 || findKiroCliDirs().length > 0;
 }
 
 export function collectExternalHarnessesSync(workspaces: WorkspaceMap, sessions: Session[]): void {
@@ -123,6 +139,7 @@ export const EXTERNAL_HARNESS_SET = new Set<string>([
   'Claude',
   'Codex',
   'Kiro',
+  'Kiro CLI',
   'OpenCode',
 ]);
 

@@ -19,6 +19,8 @@ AI Engineer Coach reads logs from multiple AI coding tools:
 | **Codex** | Session history from OpenAI's terminal agent |
 | **OpenCode** | Session logs from the open-source terminal coding tool |
 | **GitHub Copilot CLI** | Session state and history from the Copilot CLI terminal agent |
+| **Kiro** | Session files from Amazon's Kiro AI IDE |
+| **Kiro CLI** | Session files from the Kiro CLI terminal agent |
 
 ## How It Works
 

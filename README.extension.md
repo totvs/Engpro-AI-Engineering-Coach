@@ -62,6 +62,8 @@ The extension is organized into three sections: **Observe**, **Measure**, and **
 | **Codex** | macOS/Linux: `~/.codex/sessions/`<br>Windows: `%USERPROFILE%\.codex\sessions\` |
 | **OpenCode** | macOS/Linux: `~/.local/share/opencode/`<br>Windows: `%USERPROFILE%\.local\share\opencode\` |
 | **GitHub Copilot CLI** | `~/.copilot/session-state/` and `~/.copilot/history-session-state/` |
+| **Kiro** | macOS/Linux: `~/.kiro/sessions/<workspace-hash>/` |
+| **Kiro CLI** | macOS/Linux: `~/.kiro/sessions/cli/` |
 
 ### Chat
 

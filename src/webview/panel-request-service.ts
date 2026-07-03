@@ -1047,6 +1047,11 @@ ${contextSection}`;
   }
 
   private resolveWorkspaceRoot(workspace: Workspace): string | null {
+    // Kiro (panel & CLI) stores the real project path directly in workspace.path.
+    if (workspace.id.startsWith('kiro-') && fs.existsSync(workspace.path)) {
+      return workspace.path;
+    }
+
     const wsJson = path.join(workspace.path, 'workspace.json');
     try {
       const data = readJsonRecord(wsJson);

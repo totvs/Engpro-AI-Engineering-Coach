@@ -42,6 +42,14 @@ Reads Copilot Chat conversation logs from Apple's Xcode IDE. Sessions are parsed
 
 Parses session state and history files from the GitHub Copilot CLI terminal agent. Captures prompts, completions, model usage, and per-model token metrics reported at session shutdown.
 
+## Kiro
+
+Parses session files from Amazon's Kiro AI IDE. Sessions are stored under `~/.kiro/sessions/<workspace-hash>/sess_<uuid>/` and appear in the dashboard as the `Kiro` harness.
+
+## Kiro CLI
+
+Parses sessions from the Kiro CLI terminal agent. Session files are stored flat under `~/.kiro/sessions/cli/` as `<uuid>.json` (metadata) and `<uuid>.jsonl` (messages). Sessions from the same working directory are grouped under the same workspace entry. Kiro CLI does not expose token or credit counters; those fields will be blank in consumption views.
+
 ## Workspace Filtering
 
 You can filter analytics to a single workspace or view aggregated data across all workspaces. The bottom-left panel in the UI provides workspace and harness selectors.

@@ -27,6 +27,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { Session, SessionRequest } from './types';
 import {
   assertTrustedPath,
@@ -519,6 +520,456 @@ export async function parseKiroSessionsAsync(
     }
 
     // Yield to the event loop every 10 sessions to keep the UI responsive.
+    if (i % 10 === 0) await new Promise<void>(r => setTimeout(r, 0));
+  }
+
+  return sessions;
+}
+
+// ====================================================================
+// Kiro CLI session parser
+//
+// Data layout:
+//   ~/.kiro/sessions/cli/<uuid>.json    - session metadata + per-turn billing
+//   ~/.kiro/sessions/cli/<uuid>.jsonl   - messages
+//
+// Each .json: { session_id, cwd, created_at, updated_at, title,
+//               session_state.conversation_metadata.user_turn_metadatas[] }
+//   user_turn_metadatas[i]:
+//     message_ids[0]      - user Prompt message_id (join key with JSONL)
+//     metering_usage[]    - per-cycle credit entries { value, unit: "credit" }
+//     turn_duration       - { secs, nanos } wall-clock duration
+//
+// Each .jsonl line: { version: "v1", kind: "Prompt"|"AssistantMessage"|"ToolResults", data }
+//   Prompt:           { message_id, content: [{kind:"text", data:string}], meta: {timestamp} }
+//   AssistantMessage: { message_id, content: [{kind:"text"|"toolUse", data:{toolUseId,name,input}}] }
+//   ToolResults:      { message_id, content: [{kind:"toolResult", data:{toolUseId,content,status}}] }
+//
+// Turn reconstruction: each Prompt starts a new turn; the turn ends at the next Prompt (or EOF).
+// Billing: credits and elapsed time are joined from the .json by matching message_ids[0] to
+// the Prompt's message_id, mirroring how the IDE parser reads usage_summary envelopes.
+// Tool names: write (create/strReplace via input.path), read (input.operations[].path),
+//             shell, glob (tracked for toolsUsed; no file path extracted for glob/shell).
+// ====================================================================
+
+// ---- Kiro CLI session.json schema ----
+
+interface KiroCliSessionJson {
+  session_id?: string;
+  cwd?: string;
+  created_at?: string;
+  updated_at?: string;
+  title?: string;
+  session_created_reason?: string;
+  /** Full agent session state — contains per-turn billing under
+   *  session_state.conversation_metadata.user_turn_metadatas[]. */
+  session_state?: unknown;
+}
+
+// ---- Kiro CLI per-turn billing (extracted from session.json) ----
+
+interface KiroCliTurnBilling {
+  /** Total credits consumed by the turn (sum of metering_usage[].value). */
+  creditsUsed: number | null;
+  /** Wall-clock duration of the agent loop in milliseconds. */
+  totalElapsed: number | null;
+}
+
+/**
+ * Extracts per-turn billing from
+ * `session_state.conversation_metadata.user_turn_metadatas[]`.
+ *
+ * Returns a Map keyed by the user Prompt's message_id (= message_ids[0] of
+ * each turn metadata entry) so that reconstructKiroCliRequests can attach
+ * credits and elapsed time to each SessionRequest — mirroring what the IDE
+ * parser does via usage_summary envelopes in messages.jsonl.
+ */
+function extractKiroCliTurnBilling(meta: KiroCliSessionJson): Map<string, KiroCliTurnBilling> {
+  const map = new Map<string, KiroCliTurnBilling>();
+  try {
+    const state = meta.session_state;
+    if (typeof state !== 'object' || state === null) return map;
+    const convMeta = (state as Record<string, unknown>).conversation_metadata;
+    if (typeof convMeta !== 'object' || convMeta === null) return map;
+    const turns = (convMeta as Record<string, unknown>).user_turn_metadatas;
+    if (!Array.isArray(turns)) return map;
+
+    for (const turn of turns) {
+      if (typeof turn !== 'object' || turn === null) continue;
+      const t = turn as Record<string, unknown>;
+
+      // The first non-null entry in message_ids is the user Prompt's message_id.
+      const messageIds = Array.isArray(t.message_ids) ? t.message_ids : [];
+      const promptId = messageIds.find((id): id is string => typeof id === 'string');
+      if (!promptId) continue;
+
+      // Sum credits across all per-cycle metering_usage entries.
+      let creditsUsed: number | null = null;
+      const metering = Array.isArray(t.metering_usage) ? t.metering_usage : [];
+      for (const entry of metering) {
+        if (typeof entry === 'object' && entry !== null) {
+          const e = entry as Record<string, unknown>;
+          if (e.unit === 'credit' && typeof e.value === 'number') {
+            creditsUsed = (creditsUsed ?? 0) + e.value;
+          }
+        }
+      }
+
+      // Elapsed time in milliseconds from turn_duration.{secs, nanos}.
+      let totalElapsed: number | null = null;
+      const dur = t.turn_duration;
+      if (typeof dur === 'object' && dur !== null) {
+        const d = dur as Record<string, unknown>;
+        if (typeof d.secs === 'number') {
+          totalElapsed = d.secs * 1000 + Math.round((typeof d.nanos === 'number' ? d.nanos : 0) / 1e6);
+        }
+      }
+
+      map.set(promptId, { creditsUsed, totalElapsed });
+    }
+  } catch {
+    // Defensive: malformed session_state is silently ignored.
+  }
+  return map;
+}
+
+/**
+ * Extracts the model identifier from
+ * `session_state.rts_model_state.model_info.model_id`.
+ * This is a session-level field — all turns within a CLI session use the
+ * same model, mirroring the IDE format where modelId comes from session.json.
+ */
+function extractKiroCliModelId(meta: KiroCliSessionJson): string {
+  try {
+    const state = meta.session_state;
+    if (typeof state !== 'object' || state === null) return '';
+    const rts = (state as Record<string, unknown>).rts_model_state;
+    if (typeof rts !== 'object' || rts === null) return '';
+    const info = (rts as Record<string, unknown>).model_info;
+    if (typeof info !== 'object' || info === null) return '';
+    const id = (info as Record<string, unknown>).model_id;
+    return typeof id === 'string' ? id : '';
+  } catch {
+    return '';
+  }
+}
+
+// ---- Kiro CLI JSONL message types ----
+
+interface KiroCliEnvelope {
+  version?: string;
+  kind: string;
+  data: Record<string, unknown>;
+}
+
+interface KiroCliContentItem {
+  kind: string;
+  data: unknown;
+}
+
+interface KiroCliToolUseData {
+  toolUseId?: string;
+  name?: string;
+  input?: Record<string, unknown>;
+}
+
+// ---- CLI tool classification ----
+
+/** Kiro CLI tools that write/create files (input.path = file path). */
+const KIRO_CLI_WRITE_TOOLS = new Set(['write']);
+
+/** Kiro CLI tools that read files (input.operations[].path). */
+const KIRO_CLI_READ_TOOLS = new Set(['read']);
+
+function applyKiroCliToolUse(
+  toolName: string,
+  input: Record<string, unknown>,
+  editedFiles: string[],
+  referencedFiles: string[],
+): void {
+  if (KIRO_CLI_WRITE_TOOLS.has(toolName)) {
+    const p = typeof input.path === 'string' ? input.path : null;
+    if (p) editedFiles.push(p);
+    return;
+  }
+  if (KIRO_CLI_READ_TOOLS.has(toolName)) {
+    const ops = Array.isArray(input.operations) ? input.operations : [];
+    for (const op of ops) {
+      if (typeof op === 'object' && op !== null) {
+        const p = (op as Record<string, unknown>).path;
+        if (typeof p === 'string') referencedFiles.push(p);
+      }
+    }
+  }
+}
+
+// ---- CLI turn accumulator ----
+
+interface KiroCliTurnAccumulator {
+  userContent: string;
+  userTimestamp: number | null;
+  userMessageId: string | null;
+  assistantTexts: string[];
+  toolsUsed: string[];
+  editedFiles: string[];
+  referencedFiles: string[];
+}
+
+function emptyCliTurn(): KiroCliTurnAccumulator {
+  return {
+    userContent: '',
+    userTimestamp: null,
+    userMessageId: null,
+    assistantTexts: [],
+    toolsUsed: [],
+    editedFiles: [],
+    referencedFiles: [],
+  };
+}
+
+function reconstructKiroCliRequests(
+  envelopes: KiroCliEnvelope[],
+  sessionId: string,
+  billing: Map<string, KiroCliTurnBilling>,
+  modelId: string,
+): SessionRequest[] {
+  const requests: SessionRequest[] = [];
+  let requestIndex = 0;
+  let currentTurn: KiroCliTurnAccumulator | null = null;
+
+  function flushTurn(): void {
+    if (!currentTurn) return;
+    if (!currentTurn.userContent && !currentTurn.userMessageId) {
+      currentTurn = null;
+      return;
+    }
+    const turnBilling = currentTurn.userMessageId ? billing.get(currentTurn.userMessageId) : undefined;
+    requests.push(createRequest({
+      requestId: currentTurn.userMessageId || `kiro-cli-${sessionId}-${requestIndex}`,
+      timestamp: currentTurn.userTimestamp,
+      messageText: currentTurn.userContent,
+      responseText: currentTurn.assistantTexts.join('\n'),
+      agentName: 'Kiro CLI',
+      agentMode: 'agent',
+      modelId,
+      toolsUsed: currentTurn.toolsUsed,
+      editedFiles: [...new Set(currentTurn.editedFiles)],
+      referencedFiles: [...new Set(currentTurn.referencedFiles)],
+      isCanceled: false,
+      totalElapsed: turnBilling?.totalElapsed ?? null,
+      // Mirror Kiro IDE: pass creditsUsed only when a positive value was recorded.
+      creditsUsed: turnBilling?.creditsUsed ?? undefined,
+      // Kiro CLI reports credits; per-token fields are not available.
+      promptTokens: null,
+      completionTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+    }));
+    requestIndex++;
+    currentTurn = null;
+  }
+
+  for (const envelope of envelopes) {
+    switch (envelope.kind) {
+      case 'Prompt': {
+        flushTurn();
+        currentTurn = emptyCliTurn();
+        const data = envelope.data;
+        currentTurn.userMessageId = typeof data.message_id === 'string' ? data.message_id : null;
+        if (Array.isArray(data.content)) {
+          const texts: string[] = [];
+          for (const item of data.content as KiroCliContentItem[]) {
+            if (item.kind === 'text' && typeof item.data === 'string') texts.push(item.data);
+          }
+          currentTurn.userContent = texts.join('\n');
+        }
+        // Kiro CLI stores timestamp in seconds (unix epoch).
+        const meta = data.meta;
+        if (typeof meta === 'object' && meta !== null) {
+          const ts = (meta as Record<string, unknown>).timestamp;
+          if (typeof ts === 'number') currentTurn.userTimestamp = ts * 1000;
+        }
+        break;
+      }
+
+      case 'AssistantMessage': {
+        if (!currentTurn) break;
+        const data = envelope.data;
+        if (!Array.isArray(data.content)) break;
+        for (const item of data.content as KiroCliContentItem[]) {
+          if (item.kind === 'text' && typeof item.data === 'string') {
+            currentTurn.assistantTexts.push(item.data);
+          } else if (item.kind === 'toolUse') {
+            const td = item.data as KiroCliToolUseData;
+            const toolName = typeof td.name === 'string' ? td.name : '';
+            if (toolName) {
+              currentTurn.toolsUsed.push(toolName);
+              if (td.input) applyKiroCliToolUse(toolName, td.input, currentTurn.editedFiles, currentTurn.referencedFiles);
+            }
+          }
+        }
+        break;
+      }
+
+      case 'ToolResults':
+        // Tool names are already captured from AssistantMessage toolUse entries.
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  flushTurn();
+  return requests;
+}
+
+function parseKiroCliEnvelopes(raw: string): KiroCliEnvelope[] {
+  const envelopes: KiroCliEnvelope[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue;
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.kind !== 'string') continue;
+      if (typeof obj.data !== 'object' || obj.data === null) continue;
+      envelopes.push({
+        version: typeof obj.version === 'string' ? obj.version : undefined,
+        kind: obj.kind,
+        data: obj.data as Record<string, unknown>,
+      });
+    } catch {
+      // skip malformed lines
+    }
+  }
+  return envelopes;
+}
+
+function kiroCliWorkspaceId(cwd: string): string {
+  return createHash('sha256').update(cwd, 'utf8').digest('hex').slice(0, 16);
+}
+
+function parseKiroCliSessionFile(sessionId: string, cliRoot: string): Session | null {
+  const jsonPath = path.join(cliRoot, `${sessionId}.json`);
+  const jsonlPath = path.join(cliRoot, `${sessionId}.jsonl`);
+
+  assertTrustedPath(jsonPath);
+  assertTrustedPath(jsonlPath);
+
+  const jsonRaw = readFileSafe(jsonPath);
+  if (jsonRaw === null) return null;
+  let meta: KiroCliSessionJson;
+  try {
+    const parsed: unknown = JSON.parse(jsonRaw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    meta = parsed as KiroCliSessionJson;
+  } catch {
+    return null;
+  }
+
+  if (!fs.existsSync(jsonlPath)) return null;
+  const jsonlRaw = readFileSafe(jsonlPath);
+  if (jsonlRaw === null) return null;
+
+  const envelopes = parseKiroCliEnvelopes(jsonlRaw);
+  if (envelopes.length === 0) return null;
+
+  const actualSessionId = typeof meta.session_id === 'string' ? meta.session_id : sessionId;
+  const cwd = typeof meta.cwd === 'string' ? meta.cwd : '';
+  const workspaceName = cwd ? path.basename(cwd) : actualSessionId.slice(0, 8);
+  const workspaceId = cwd ? `kiro-cli-${kiroCliWorkspaceId(cwd)}` : `kiro-cli-${actualSessionId}`;
+
+  const billing = extractKiroCliTurnBilling(meta);
+  const modelId = extractKiroCliModelId(meta);
+  const requests = reconstructKiroCliRequests(envelopes, actualSessionId, billing, modelId);
+  if (requests.length === 0) return null;
+
+  return createSession({
+    sessionId: actualSessionId,
+    workspaceId,
+    workspaceName,
+    workspaceRootPath: cwd || undefined,
+    harness: 'Kiro CLI',
+    location: 'terminal',
+    requests,
+    hasDevcontainer: detectDevcontainerFromRequests(requests, cwd),
+  });
+}
+
+/**
+ * Returns `~/.kiro/sessions/cli` if the directory exists; otherwise an empty array.
+ * Follows the same convention as `findKiroDirs()` and `findClaudeDirs()`.
+ */
+export function findKiroCliDirs(): string[] {
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  if (!home) return [];
+  const cliRoot = path.join(home, '.kiro', 'sessions', 'cli');
+  return fs.existsSync(cliRoot) ? [cliRoot] : [];
+}
+
+/**
+ * Parses all Kiro CLI sessions found under `cliRoot` (e.g. `~/.kiro/sessions/cli`).
+ * Each session is a pair of `<uuid>.json` + `<uuid>.jsonl` files in the flat directory.
+ */
+export function parseKiroCliSessions(cliRoot: string): Session[] {
+  assertTrustedPath(cliRoot);
+  const sessions: Session[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(cliRoot, { withFileTypes: true });
+  } catch {
+    return sessions;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const sessionId = entry.name.slice(0, -5);
+    if (!sessionId || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) continue;
+    try {
+      const session = parseKiroCliSessionFile(sessionId, cliRoot);
+      if (session) sessions.push(session);
+    } catch (err) {
+      warnCore('parser-kiro-cli', `Failed to parse CLI session: ${sessionId}`, err);
+    }
+  }
+
+  return sessions;
+}
+
+/**
+ * Async version of `parseKiroCliSessions` that yields to the event loop periodically
+ * and reports per-session progress via the optional callback.
+ */
+export async function parseKiroCliSessionsAsync(
+  cliRoot: string,
+  onSession?: (idx: number, total: number, name: string) => void,
+): Promise<Session[]> {
+  assertTrustedPath(cliRoot);
+  const sessions: Session[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(cliRoot, { withFileTypes: true });
+  } catch {
+    return sessions;
+  }
+
+  const tasks = entries
+    .filter(e => e.isFile() && e.name.endsWith('.json'))
+    .map(e => e.name.slice(0, -5))
+    .filter(id => !!id && /^[a-zA-Z0-9_-]+$/.test(id));
+
+  for (let i = 0; i < tasks.length; i++) {
+    const sessionId = tasks[i];
+    if (onSession) onSession(i + 1, tasks.length, sessionId);
+
+    try {
+      const session = parseKiroCliSessionFile(sessionId, cliRoot);
+      if (session) sessions.push(session);
+    } catch (err) {
+      warnCore('parser-kiro-cli', `Failed to parse CLI session: ${sessionId}`, err);
+    }
+
     if (i % 10 === 0) await new Promise<void>(r => setTimeout(r, 0));
   }
 
