@@ -45,7 +45,7 @@ const KNOWN_FILES: FilePattern[] = [
   { relativePath: '.kiro/agents', kind: 'agent', isDir: true, dirGlob: /\.md$/i, recurse: true, fileValidator: isAgentProfileFile},
   { relativePath: '.kiro/hooks', kind: 'hook-config', isDir: true, dirGlob: /\.json$/i, recurse: true },
   { relativePath: '.kiro/prompts', kind: 'prompt', isDir: true, dirGlob: /\.prompt\.md$/i, recurse: true },
-
+  { relativePath: '.kiro/steering', kind: 'instruction', isDir: true, dirGlob: /\.md$/i, recurse: true },
 ];
 
 const CLOUD_PATH_PATTERNS = [

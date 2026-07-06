@@ -744,4 +744,106 @@ describe('findKiroCliDirs', () => {
       if (origUserProfile !== undefined) process.env.USERPROFILE = origUserProfile;
     }
   });
+
+  it('parses disclose_context tool calls for skills', () => {
+    const messages = [
+      {
+        id: 'user-1',
+        timestamp: '2026-01-15T10:00:00.000Z',
+        payload: { type: 'user', content: 'Use AI skill' },
+      },
+      {
+        id: 'turn-start-1',
+        timestamp: '2026-01-15T10:00:01.000Z',
+        payload: { type: 'turn_start', executionId: 'exec-1' },
+      },
+      {
+        id: 'tool-call-1',
+        timestamp: '2026-01-15T10:00:02.000Z',
+        payload: {
+          type: 'tool_call',
+          toolName: 'disclose_context',
+          toolCallId: 'tc-1',
+          _meta: {
+            kiro: {
+              disclosedContext: {
+                type: 'skill',
+                displayName: 'my-skill',
+                uri: '/workspace/.github/skills/my-skill/SKILL.md',
+              },
+            },
+          },
+        },
+      },
+      {
+        id: 'assistant-1',
+        timestamp: '2026-01-15T10:00:03.000Z',
+        payload: { type: 'assistant', content: 'Used skill' },
+      },
+      {
+        id: 'turn-end-1',
+        timestamp: '2026-01-15T10:00:04.000Z',
+        payload: { type: 'turn_end', stopReason: 'completed', executionId: 'exec-1' },
+      },
+    ];
+
+    withKiroSession(
+      { id: 'sess_skill', modelId: 'claude-sonnet-4.5', workspacePaths: ['/workspace'] },
+      messages,
+      (root) => {
+        const sessions = parseKiroSessions(root);
+        expect(sessions).toHaveLength(1);
+        const req = sessions[0].requests[0];
+        expect(req.skillsUsed).toContain('my-skill');
+        expect(req.referencedFiles).toContain('/workspace/.github/skills/my-skill/SKILL.md');
+      },
+    );
+  });
+
+  it('parses contextItems from user payload', () => {
+    const messages = [
+      {
+        id: 'user-1',
+        timestamp: '2026-01-15T10:00:00.000Z',
+        payload: {
+          type: 'user',
+          content: 'Check the files #[[file:/src/main.ts]] and #[[folder:/tests]]',
+          contextItems: [
+            { name: '#[[file:/config.json]]', content: '{"test":true}' },
+          ],
+        },
+      },
+      {
+        id: 'turn-start-1',
+        timestamp: '2026-01-15T10:00:01.000Z',
+        payload: { type: 'turn_start', executionId: 'exec-1' },
+      },
+      {
+        id: 'assistant-1',
+        timestamp: '2026-01-15T10:00:02.000Z',
+        payload: { type: 'assistant', content: 'Analyzed' },
+      },
+      {
+        id: 'turn-end-1',
+        timestamp: '2026-01-15T10:00:03.000Z',
+        payload: { type: 'turn_end', stopReason: 'completed', executionId: 'exec-1' },
+      },
+    ];
+
+    withKiroSession(
+      { id: 'sess_files', modelId: 'claude-sonnet-4.5' },
+      messages,
+      (root) => {
+        const sessions = parseKiroSessions(root);
+        expect(sessions).toHaveLength(1);
+        const req = sessions[0].requests[0];
+        expect(req.referencedFiles).toContain('/src/main.ts');
+        expect(req.referencedFiles).toContain('/tests');
+        expect(req.referencedFiles).toContain('/config.json');
+        expect(req.variableKinds['file']).toBeGreaterThanOrEqual(2);
+        expect(req.variableKinds['folder']).toBeGreaterThanOrEqual(1);
+      },
+    );
+  });
+
 });

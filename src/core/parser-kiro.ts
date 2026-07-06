@@ -35,6 +35,7 @@ import {
   createRequest,
   createSession,
   detectDevcontainerFromRequests,
+  extractSkillNameFromPath,
 } from './parser-shared';
 import { warnCore } from './log';
 
@@ -77,6 +78,7 @@ type KiroPayload =
 interface KiroUserPayload {
   type: 'user';
   content?: string;
+  contextItems?: Array<{ name?: string; content?: string }>;
 }
 
 interface KiroAssistantPayload {
@@ -105,6 +107,15 @@ interface KiroToolCallPayload {
   status?: string;
   kind?: string;
   executionId?: string;
+  _meta?: {
+    kiro?: {
+      disclosedContext?: {
+        type?: string;
+        displayName?: string;
+        uri?: string;
+      };
+    };
+  };
 }
 
 interface KiroUsageSummaryPayload {
@@ -203,6 +214,9 @@ interface KiroTurnAccumulator {
   toolsUsed: string[];
   editedFiles: string[];
   referencedFiles: string[];
+  skillsUsed: string[];
+  customInstructions: string[];
+  variableKinds: Record<string, number>;
   elapsedTime: number | null;
   creditsUsed: number | null;
   isCanceled: boolean;
@@ -217,6 +231,9 @@ function emptyTurn(): KiroTurnAccumulator {
     toolsUsed: [],
     editedFiles: [],
     referencedFiles: [],
+    skillsUsed: [],
+    customInstructions: [],
+    variableKinds: {},
     elapsedTime: null,
     creditsUsed: null,
     isCanceled: false,
@@ -229,7 +246,10 @@ function buildRequestFromTurn(
   agentMode: string,
   sessionId: string,
   requestIndex: number,
+  steeringFiles: string[] = [],
 ): SessionRequest {
+  const skillsUsed = [...new Set([...turn.skillsUsed, ...extractKiroSkillsFromRefs(turn.referencedFiles)])];
+  const customInstructions = [...new Set([...turn.customInstructions, ...steeringFiles])];
   return createRequest({
     requestId: turn.userMessageId || `kiro-${sessionId}-${requestIndex}`,
     timestamp: turn.userTimestamp,
@@ -241,6 +261,9 @@ function buildRequestFromTurn(
     toolsUsed: turn.toolsUsed,
     editedFiles: [...new Set(turn.editedFiles)],
     referencedFiles: [...new Set(turn.referencedFiles)],
+    skillsUsed,
+    customInstructions,
+    variableKinds: turn.variableKinds,
     isCanceled: turn.isCanceled,
     totalElapsed: turn.elapsedTime,
     creditsUsed: turn.creditsUsed ?? undefined,
@@ -252,11 +275,78 @@ function buildRequestFromTurn(
   });
 }
 
+/** Extract skill names from referencedFiles that match SKILL.md pattern. */
+function extractKiroSkillsFromRefs(referencedFiles: string[]): string[] {
+  const skills = new Set<string>();
+  for (const ref of referencedFiles) {
+    const name = extractSkillNameFromPath(ref);
+    if (name) skills.add(name);
+  }
+  return [...skills];
+}
+
+/** Detect steering files in workspace .kiro/steering directory. */
+function detectKiroSteeringFiles(workspacePath: string | null): string[] {
+  if (!workspacePath || typeof workspacePath !== 'string') return [];
+  try {
+    const steeringDir = path.join(workspacePath, '.kiro', 'steering');
+    if (!fs.existsSync(steeringDir)) return [];
+    const entries = fs.readdirSync(steeringDir, { withFileTypes: true });
+    const files: string[] = [];
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        files.push(entry.name);
+      }
+    }
+    return files;
+  } catch {
+    return [];
+  }
+}
+
+/** Parse #[[file:PATH]] and #[[folder:PATH]] markers from user content. */
+function parseContextItemsFromContent(content: string, contextItems?: Array<{ name?: string }>): { referencedFiles: string[]; variableKinds: Record<string, number> } {
+  const referencedFiles: string[] = [];
+  const variableKinds: Record<string, number> = {};
+
+  // Parse inline markers: #[[file:PATH]] or #[[folder:PATH]]
+  const markerRe = /#\[\[(file|folder):([^\]]+)\]\]/g;
+  let match;
+  while ((match = markerRe.exec(content)) !== null) {
+    const kind = match[1]; // 'file' or 'folder'
+    const path_val = match[2];
+    if (path_val) {
+      referencedFiles.push(path_val);
+      variableKinds[kind] = (variableKinds[kind] || 0) + 1;
+    }
+  }
+
+  // Parse contextItems array (name format: #[[file:/path]] or #[[folder:/path]])
+  if (Array.isArray(contextItems)) {
+    for (const item of contextItems) {
+      if (item.name && typeof item.name === 'string') {
+        const m = item.name.match(/^#\[\[(file|folder):(.+)\]\]$/);
+        if (m) {
+          const kind = m[1];
+          const path_val = m[2];
+          if (path_val && !referencedFiles.includes(path_val)) {
+            referencedFiles.push(path_val);
+            variableKinds[kind] = (variableKinds[kind] || 0) + 1;
+          }
+        }
+      }
+    }
+  }
+
+  return { referencedFiles, variableKinds };
+}
+
 function reconstructKiroRequests(
   envelopes: KiroEnvelope[],
   modelId: string,
   agentMode: string,
   sessionId: string,
+  steeringFiles: string[] = [],
 ): SessionRequest[] {
   const requests: SessionRequest[] = [];
   let requestIndex = 0;
@@ -275,11 +365,16 @@ function reconstructKiroRequests(
       case 'user': {
         const p = payload as KiroUserPayload;
         // A new user message: keep the latest one as pending.
+        // Parse contextItems and content for file references
+        const { referencedFiles: parsedRefs, variableKinds: parsedVars } = parseContextItemsFromContent(p.content ?? '', p.contextItems);
         pendingUser = {
           content: typeof p.content === 'string' ? p.content : '',
           timestamp: ts,
           id: envelope.id ?? null,
         };
+        // Store parsed items for consumption by turn_start
+        (pendingUser as any)._parsedRefs = parsedRefs;
+        (pendingUser as any)._parsedVars = parsedVars;
         break;
       }
 
@@ -291,6 +386,16 @@ function reconstructKiroRequests(
           currentTurn.userContent = pendingUser.content;
           currentTurn.userTimestamp = pendingUser.timestamp;
           currentTurn.userMessageId = pendingUser.id;
+          // Transfer parsed references and variable kinds
+          if ((pendingUser as any)._parsedRefs) {
+            currentTurn.referencedFiles.push(...(pendingUser as any)._parsedRefs);
+          }
+          if ((pendingUser as any)._parsedVars) {
+            const vars = (pendingUser as any)._parsedVars;
+            for (const [kind, count] of Object.entries(vars)) {
+              currentTurn.variableKinds[kind] = (currentTurn.variableKinds[kind] || 0) + (count as number);
+            }
+          }
           pendingUser = null;
         }
         // executionId is available if needed for debugging: p.executionId
@@ -310,6 +415,21 @@ function reconstructKiroRequests(
         const p = payload as KiroToolCallPayload;
         if (currentTurn) {
           currentTurn.toolsUsed.push(p.toolName);
+          // Handle disclose_context tool for skills and steering
+          if (p.toolName === 'disclose_context' && p._meta?.kiro?.disclosedContext) {
+            const dc = p._meta.kiro.disclosedContext;
+            if (dc.type === 'skill' && dc.displayName) {
+              currentTurn.skillsUsed.push(dc.displayName);
+              if (dc.uri && !currentTurn.referencedFiles.includes(dc.uri)) {
+                currentTurn.referencedFiles.push(dc.uri);
+              }
+            } else if (dc.type === 'steering' && dc.displayName) {
+              currentTurn.customInstructions.push(dc.displayName);
+              if (dc.uri && !currentTurn.referencedFiles.includes(dc.uri)) {
+                currentTurn.referencedFiles.push(dc.uri);
+              }
+            }
+          }
           if (p.args) {
             applyKiroToolCall(p.toolName, p.args, currentTurn.editedFiles, currentTurn.referencedFiles);
           }
@@ -342,7 +462,7 @@ function reconstructKiroRequests(
           // Only emit a request if the turn had a user message.
           if (currentTurn.userContent || currentTurn.userMessageId) {
             const request = buildRequestFromTurn(
-              currentTurn, modelId, agentMode, sessionId, requestIndex,
+              currentTurn, modelId, agentMode, sessionId, requestIndex, steeringFiles,
             );
             requests.push(request);
             requestIndex++;
@@ -400,10 +520,11 @@ function parseKiroSessionDir(
   if (messagesRaw === null) return null;
 
   const envelopes = parseKiroEnvelopes(messagesRaw);
+  const steeringFiles = detectKiroSteeringFiles(workspacePath);
   if (envelopes.length === 0) return null;
 
   // 3. Reconstruct conversation turns into requests
-  const requests = reconstructKiroRequests(envelopes, modelId, agentMode, sessionId);
+  const requests = reconstructKiroRequests(envelopes, modelId, agentMode, sessionId, steeringFiles);
   if (requests.length === 0) return null;
 
   return createSession({
@@ -713,6 +834,9 @@ interface KiroCliTurnAccumulator {
   toolsUsed: string[];
   editedFiles: string[];
   referencedFiles: string[];
+  skillsUsed: string[];
+  customInstructions: string[];
+  variableKinds: Record<string, number>;
 }
 
 function emptyCliTurn(): KiroCliTurnAccumulator {
@@ -724,6 +848,9 @@ function emptyCliTurn(): KiroCliTurnAccumulator {
     toolsUsed: [],
     editedFiles: [],
     referencedFiles: [],
+    skillsUsed: [],
+    customInstructions: [],
+    variableKinds: {},
   };
 }
 
@@ -732,6 +859,7 @@ function reconstructKiroCliRequests(
   sessionId: string,
   billing: Map<string, KiroCliTurnBilling>,
   modelId: string,
+  steeringFiles: string[] = [],
 ): SessionRequest[] {
   const requests: SessionRequest[] = [];
   let requestIndex = 0;
@@ -744,6 +872,8 @@ function reconstructKiroCliRequests(
       return;
     }
     const turnBilling = currentTurn.userMessageId ? billing.get(currentTurn.userMessageId) : undefined;
+    const skillsUsed = [...new Set([...currentTurn.skillsUsed, ...extractKiroSkillsFromRefs(currentTurn.referencedFiles)])];
+    const customInstructions = [...new Set([...currentTurn.customInstructions, ...steeringFiles])];
     requests.push(createRequest({
       requestId: currentTurn.userMessageId || `kiro-cli-${sessionId}-${requestIndex}`,
       timestamp: currentTurn.userTimestamp,
@@ -755,6 +885,9 @@ function reconstructKiroCliRequests(
       toolsUsed: currentTurn.toolsUsed,
       editedFiles: [...new Set(currentTurn.editedFiles)],
       referencedFiles: [...new Set(currentTurn.referencedFiles)],
+      skillsUsed,
+      customInstructions,
+      variableKinds: currentTurn.variableKinds,
       isCanceled: false,
       totalElapsed: turnBilling?.totalElapsed ?? null,
       // Mirror Kiro IDE: pass creditsUsed only when a positive value was recorded.
@@ -882,7 +1015,8 @@ function parseKiroCliSessionFile(sessionId: string, cliRoot: string): Session | 
 
   const billing = extractKiroCliTurnBilling(meta);
   const modelId = extractKiroCliModelId(meta);
-  const requests = reconstructKiroCliRequests(envelopes, actualSessionId, billing, modelId);
+  const steeringFiles = detectKiroSteeringFiles(cwd);
+  const requests = reconstructKiroCliRequests(envelopes, actualSessionId, billing, modelId, steeringFiles);
   if (requests.length === 0) return null;
 
   return createSession({
